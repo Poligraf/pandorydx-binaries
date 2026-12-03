@@ -1,9 +1,14 @@
 diff -ruN a/machine/machine.cpp b/machine/machine.cpp
---- a/machine/machine.cpp	2026-12-03 06:54:44.788619873 +0000
-+++ b/machine/machine.cpp	2026-12-03 06:54:44.868955967 +0000
-@@ -6,6 +6,14 @@
+--- a/machine/machine.cpp	2026-12-03 11:22:36.825049106 +0000
++++ b/machine/machine.cpp	2026-12-03 11:22:38.439866185 +0000
+@@ -5,7 +5,19 @@
+ 
  #include "../runtime/state.h"
  
++#include <thread>
++#include <mutex>
++#include <condition_variable>
++#include <atomic>
  #include <algorithm>
 +#ifdef CPS2_PANDORY
 +#include <time.h>
@@ -16,17 +21,53 @@ diff -ruN a/machine/machine.cpp b/machine/machine.cpp
  #include <map>
  #include <cstdio>
  #include <cstdlib>
-@@ -322,7 +330,17 @@
+@@ -63,6 +75,9 @@
+     sources.board = roms.board;
+     video = Video(sources);
+     eeprom.eightBit = m_cps1;
++#ifdef CPS2_PANDORY
++    soundThread = !getenv("CPS2_SOUND_THREAD") || atoi(getenv("CPS2_SOUND_THREAD")) != 0; // (the frontend's too)
++#endif
+     std::copy(std::begin(roms.board.dip), std::end(roms.board.dip), dip);
+     if (m_cps1 && !roms.board.qsound) {
+         m_classic = std::make_unique<Cps1Sound>(roms.samples.data(), roms.samples.size());
+@@ -111,6 +126,9 @@
+ }
+ 
+ void Machine::Reset() {
++#ifdef CPS2_PANDORY
++    SoundFrameEnd(); // (the sound side's core idle first)
++#endif
+     std::fill(ram.begin(), ram.end(), 0);
+     std::fill(videoRam.begin(), videoRam.end(), 0);
+     std::fill(objectRam.begin(), objectRam.end(), 0);
+@@ -219,6 +237,15 @@
+     do {
+         RunLine();
+     } while (m_line != kBlankingLine);
++#ifdef CPS2_PANDORY
++    if (profiling) {
++        const uint64_t t0 = ProfileNs();
++        SoundFrameEnd();
++        profileSoundNs += ProfileNs() - t0;
++    } else {
++        SoundFrameEnd();
++    }
++#endif
+     m_panelDrawn = m_panelDrawing;
+     soundtrack.Frame();
+     frame++;
+@@ -322,7 +349,17 @@
      }
      cpu.Run(m_lineStart, cpuMode);
  
 +#ifdef CPS2_PANDORY
 +    if (profiling) {
 +        const uint64_t t0 = ProfileNs();
-+        RunSound(kSoundCyclesPerLine);
++        SoundLine(kSoundCyclesPerLine);
 +        profileSoundNs += ProfileNs() - t0;
 +    } else {
-+        RunSound(kSoundCyclesPerLine);
++        SoundLine(kSoundCyclesPerLine);
 +    }
 +#else
      RunSound(kSoundCyclesPerLine);
@@ -34,7 +75,7 @@ diff -ruN a/machine/machine.cpp b/machine/machine.cpp
  
      if (nativeVideo.checking && m_line >= Video::kFirstLine && m_line < Video::kFirstLine + Video::kHeight) {
          // (the registers the line is drawn with, as the game's side has them: --video check)
-@@ -330,6 +348,9 @@
+@@ -330,6 +367,9 @@
          nativeVideo.BoardLayers(native_video::DecodeLayers(cpsA, cpsB, objectRegs, m_roms.board.layerControl, nativeVideo.cps1Masks),
                                  m_line - Video::kFirstLine);
      }
@@ -44,7 +85,7 @@ diff -ruN a/machine/machine.cpp b/machine/machine.cpp
      if (drawing && m_line >= Video::kFirstLine && m_line < Video::kFirstLine + Video::kHeight) {
          const int row = m_line - Video::kFirstLine;
          uint32_t *out = &m_picture[static_cast<size_t>(row) * m_pictureWidth];
-@@ -340,6 +361,18 @@
+@@ -340,6 +380,18 @@
                  video.RenderLine(row, to);
              }
          };
@@ -63,7 +104,7 @@ diff -ruN a/machine/machine.cpp b/machine/machine.cpp
          // (a machine whose picture another draws from its records keeps only them, but for a check: ownPicture)
          if (!ownPicture && !nativeVideo.checking) {
          } else if (m_panelDrawing) {
-@@ -350,7 +383,21 @@
+@@ -350,7 +402,21 @@
          if (nativeVideo.Active()) {
              nativeVideo.BoardLine(row, &m_picture[static_cast<size_t>(row) * m_pictureWidth], video.Options(), video.ComparablePicture());
          }
@@ -76,19 +117,183 @@ diff -ruN a/machine/machine.cpp b/machine/machine.cpp
 +            }
 +        }
 +#endif
-+    }
+     }
 +#ifdef CPS2_PANDORY
 +    if (drawStart) {
 +        profileVideoNs += ProfileNs() - drawStart;
-     }
++    }
 +#endif
      m_line = (m_line + 1) % kLines;
  }
  
+@@ -455,15 +521,134 @@
+     m_classicFraction += static_cast<uint64_t>(cycles) * Cps1Sound::kClock;
+     m_soundTime += m_classicFraction / kSoundClock;
+     m_classicFraction %= kSoundClock;
++#ifdef CPS2_PANDORY
++    std::vector<int16_t> &out = m_classicOut ? *m_classicOut : audio;
++#else
++    std::vector<int16_t> &out = audio;
++#endif
+     while (soundCpu.cycles < m_soundTime) {
+         const uint64_t next = std::min(m_soundTime, m_classic->NextEvent());
+         soundCpu.SetInterruptLine(m_classic->Interrupt());
+         soundCpu.Run(next, soundMode);
+         soundCpu.cycles = std::max(soundCpu.cycles, next);
+-        m_classic->RunTo(soundCpu.cycles, audio);
++        m_classic->RunTo(soundCpu.cycles, out);
+     }
+ }
+ 
++#ifdef CPS2_PANDORY
++// The classic CPS-1's sound side on a core of its own (soundThread). All it has of the 68000's are the two latches,
++// and all the 68000 has of it is its samples: so each of the frame's lines hands the thread the latches as they are
++// once the 68000's line is done (what the Z80 would read, run right after it, as it is without the thread), the thread
++// runs the sound side's line with them, and at the frame's end its samples join the frame's. The same samples, in the
++// same frame, so save states, rewind, run-ahead and replays see nothing different; between frames the thread is idle.
++struct Machine::SoundWorker {
++    static constexpr int kMostLines = 1024;
++    Machine &m;
++    std::thread thread;
++    std::mutex lock;
++    std::condition_variable wake, caughtUp;
++    std::atomic<int> queued{0}, done{0};
++    std::atomic<bool> sleeping{false}, stop{false};
++    int cycles[kMostLines] = {};
++    uint8_t latch[kMostLines][2] = {};
++    std::vector<int16_t> samples;
++
++    explicit SoundWorker(Machine &machine)
++        : m(machine) {
++        thread = std::thread([this] { Run(); });
++    }
++    ~SoundWorker() {
++        {
++            std::lock_guard<std::mutex> l(lock);
++            stop = true;
++        }
++        wake.notify_all();
++        thread.join();
++    }
++    void Run() {
++        for (;;) {
++            // (where it is: `done`, which SoundFrameEnd sets to 0 again at a frame's end, while it sleeps. All four of
++            // "queued", "done" and "sleeping"'s stores and loads here and in SoundLine are sequentially consistent: its
++            // "sleeping" then "queued" against SoundLine's "queued" then "sleeping", or each could see the other's old
++            // value, and a line would wait for ever)
++            const int at = done.load(std::memory_order_seq_cst);
++            if (at == queued.load(std::memory_order_seq_cst)) {
++                std::unique_lock<std::mutex> l(lock);
++                sleeping = true;
++                caughtUp.notify_all();
++                wake.wait(l, [&] { return stop || done.load(std::memory_order_seq_cst) != queued.load(std::memory_order_seq_cst); });
++                sleeping = false;
++                if (stop) {
++                    return;
++                }
++                continue;
++            }
++            m.m_z80Latch[0] = latch[at][0];
++            m.m_z80Latch[1] = latch[at][1];
++            m.RunClassicSound(cycles[at]);
++            done.store(at + 1, std::memory_order_seq_cst);
++        }
++    }
++};
++
++Machine::~Machine() = default;
++
++void Machine::SoundLine(int cycles) {
++    if (!m_classic || !soundThread || soundSide != SoundSide::Z80) {
++        if (m_soundWorker) {
++            SoundFrameEnd(); // (switched off part way: what was handed over is finished first)
++        }
++        if (m_classic) {
++            m_z80Latch[0] = m_latch[0];
++            m_z80Latch[1] = m_latch[1];
++        }
++        RunSound(cycles);
++        return;
++    }
++    if (!m_soundWorker) {
++        m_soundWorker = std::make_unique<SoundWorker>(*this);
++    }
++    SoundWorker &w = *m_soundWorker;
++    const int n = w.queued.load(std::memory_order_relaxed);
++    if (n == SoundWorker::kMostLines) { // (never, a frame being 262 lines: but done here, and the count starts again)
++        SoundFrameEnd();
++        SoundLine(cycles);
++        return;
++    }
++    if (n == 0) {
++        m_classicOut = &w.samples; // (the thread's samples until the frame's end)
++    }
++    w.cycles[n] = cycles;
++    w.latch[n][0] = m_latch[0];
++    w.latch[n][1] = m_latch[1];
++    w.queued.store(n + 1, std::memory_order_seq_cst);  // (seq_cst: see SoundWorker::Run)
++    if (w.sleeping.load(std::memory_order_seq_cst)) {
++        std::lock_guard<std::mutex> l(w.lock); // (it waits only when it has caught up: wake it)
++        w.wake.notify_one();
++    }
++}
++
++void Machine::SoundFrameEnd() {
++    if (!m_soundWorker) {
++        return;
++    }
++    SoundWorker &w = *m_soundWorker;
++    const int n = w.queued.load(std::memory_order_relaxed);
++    if (n == 0) {
++        return;
++    }
++    {
++        std::unique_lock<std::mutex> l(w.lock);
++        w.caughtUp.wait(l, [&] { return w.done.load(std::memory_order_seq_cst) == n && w.sleeping.load(); });
++        w.queued.store(0, std::memory_order_seq_cst); // (it sleeps, and cannot wake while this holds the lock)
++        w.done.store(0, std::memory_order_seq_cst);
++    }
++    m_classicOut = nullptr;
++    audio.insert(audio.end(), w.samples.begin(), w.samples.end());
++    w.samples.clear();
++}
++#endif
++
+ // The Z80's writes to the chip and the driver's must be the same, in the same order (they need not come at
+ // the same moment: the Z80 takes time over its work)
+ void Machine::CompareSound() {
+@@ -1155,10 +1340,17 @@
+         return m_classic->ReadYm(soundCpu.cycles);
+     case 0xF002:
+         return m_classic->ReadOki();
++#ifdef CPS2_PANDORY
++    case 0xF008:
++        return m_z80Latch[0]; // (the latches as the 68000 left them at the line's end: SoundLine)
++    case 0xF00A:
++        return m_z80Latch[1];
++#else
+     case 0xF008:
+         return m_latch[0];
+     case 0xF00A:
+         return m_latch[1];
++#endif
+     }
+     return 0xFF;
+ }
+@@ -1190,6 +1382,9 @@
+ }
+ 
+ void Machine::Serialize(Archive &ar) {
++#ifdef CPS2_PANDORY
++    SoundFrameEnd(); // (the sound side's core idle first)
++#endif
+     ar.Mark(0x4D414348);
+     cpu.Serialize(ar);
+     soundCpu.Serialize(ar);
 diff -ruN a/machine/machine.h b/machine/machine.h
---- a/machine/machine.h	2026-12-03 06:54:44.788725924 +0000
-+++ b/machine/machine.h	2026-12-03 06:54:44.868980495 +0000
-@@ -64,6 +64,15 @@
+--- a/machine/machine.h	2026-12-03 11:22:36.825148239 +0000
++++ b/machine/machine.h	2026-12-03 11:22:38.439901737 +0000
+@@ -64,6 +64,22 @@
      // Off: the frame's lines are not drawn (the picture keeps what it had). For frames whose picture nobody sees: a
      // rollback's frames run again, but for the last (port/port.h). Drawing reads the video memory and changes nothing.
      bool drawing = true;
@@ -100,13 +305,37 @@ diff -ruN a/machine/machine.h b/machine/machine.h
 +    // would be drawn from (NativeVideo::DrawFrameBands; the same picture); 0 or 1: a line at a time, as it runs)
 +    int drawBands = 0;
 +    bool m_bandFrame = false;
++    // (CPS2_SOUND_THREAD: the classic CPS-1's sound side (Z80, YM2151, OKI) run on a core of its own, a line behind the
++    // 68000 at most and done by the frame's end; the same sound, the same samples in the same frame)
++    bool soundThread = false;
++    bool SoundOnItsCore() const { // (the classic CPS-1's sound side, with soundThread: a core taken, the frontend's bands one fewer)
++        return soundThread && m_classic && soundSide == SoundSide::Z80;
++    }
++    ~Machine();
 +#endif
      static constexpr double kFramesPerSecond = 8000000.0 / 512 / 262;
  
      explicit Machine(const RomSet &roms);
+@@ -345,6 +361,16 @@
+     uint16_t ReadRegister(uint32_t address);
+     void WriteRegister(uint32_t address, uint16_t value, uint16_t mask);
+     uint16_t Input(int port) const;
++#ifdef CPS2_PANDORY
++    // The sound side's own core (soundThread): the latches as they were after each of the frame's lines, which its Z80
++    // reads in place of m_latch, and where its samples go (audio, or the thread's own until the frame's end)
++    uint8_t m_z80Latch[2] = {};
++    std::vector<int16_t> *m_classicOut = nullptr;
++    void SoundLine(int cycles); // (the 68000's line done: the sound side's, here or on its core)
++    void SoundFrameEnd();        // (waits for the sound side's lines, and adds their samples to audio)
++    struct SoundWorker;
++    std::unique_ptr<SoundWorker> m_soundWorker; // (last: stopped before the rest goes)
++#endif
+ };
+ 
+ } // namespace cps2recomp
 diff -ruN a/port/bindings.h b/port/bindings.h
---- a/port/bindings.h	2026-12-03 06:54:44.790768575 +0000
-+++ b/port/bindings.h	2026-12-03 06:54:44.869311543 +0000
+--- a/port/bindings.h	2026-12-03 11:22:36.827171696 +0000
++++ b/port/bindings.h	2026-12-03 11:22:38.440940188 +0000
 @@ -75,11 +75,26 @@
  // West, the second on South (jump, say), the third on East, then North and the shoulder and trigger. The punches
  // and kicks together have no key or button until they are given one.
@@ -145,8 +374,8 @@ diff -ruN a/port/bindings.h b/port/bindings.h
          t.bits[count++] = kBoundActions[action].bit;
      }
 diff -ruN a/port/frontend_sdl.cpp b/port/frontend_sdl.cpp
---- a/port/frontend_sdl.cpp	2026-12-03 06:54:44.791292569 +0000
-+++ b/port/frontend_sdl.cpp	2026-12-03 06:54:44.870502000 +0000
+--- a/port/frontend_sdl.cpp	2026-12-03 11:22:36.827895380 +0000
++++ b/port/frontend_sdl.cpp	2026-12-03 11:22:38.444315763 +0000
 @@ -18,6 +18,10 @@
  #include "png_write.h"
  #include "present.h"
@@ -205,7 +434,7 @@ diff -ruN a/port/frontend_sdl.cpp b/port/frontend_sdl.cpp
              if (audioLog) {
                  SDL_AudioSpec device{};
                  int frames = 0;
-@@ -622,6 +650,26 @@
+@@ -622,6 +650,38 @@
      };
      uint64_t controlsRead = 0;
      uint64_t earlyFrames = 0; // (how many frames a press started early: the log, as the game ends)
@@ -225,14 +454,26 @@ diff -ruN a/port/frontend_sdl.cpp b/port/frontend_sdl.cpp
 +    } prof;
 +    fprintf(stderr, "frame skip: %s\n", skipMost ? (skipMost == 1 ? "on (1 in a row at most)" : "on") : "off");
 +    // The picture drawn at each frame's end in so many bands at once (CPS2_THREADS, the launcher's; 0 or 1: a line at a
-+    // time as the frame runs, as on a PC). The same picture either way; the device has four cores.
-+    const int drawBands = getenv("CPS2_THREADS") ? std::clamp(atoi(getenv("CPS2_THREADS")), 0, 8) : 4;
-+    fprintf(stderr, "drawing: %s\n", drawBands > 1 ? (std::to_string(drawBands) + " bands at once, at each frame's end").c_str() : "a line at a time");
++    // time as the frame runs, as on a PC). The same picture either way. Left out, the device's four cores decide: 4 bands,
++    // or 3 where the sound has a core of its own (Machine::SoundOnItsCore: one thread a core; Ghouls'n Ghosts drew 1 ms a
++    // frame sooner so, with fewer pictures left undrawn)
++    const int bandsChosen = getenv("CPS2_THREADS") ? std::clamp(atoi(getenv("CPS2_THREADS")), 0, 8) : -1;
++    const auto bandsFor = [&](const Machine &m) { return bandsChosen >= 0 ? bandsChosen : (m.SoundOnItsCore() ? 3 : 4); };
++    // The classic CPS-1's sound side (Z80, YM2151, OKI) on a core of its own (CPS2_SOUND_THREAD, the launcher's; 0: with
++    // the 68000, as on a PC). The same sound either way; QSound games keep it with the 68000.
++    const bool soundThread = !getenv("CPS2_SOUND_THREAD") || atoi(getenv("CPS2_SOUND_THREAD")) != 0;
++    port.machine->soundThread = soundThread;
++    {
++        const int bands = bandsFor(*port.machine);
++        fprintf(stderr, "sound side: %s\n", port.machine->SoundOnItsCore() ? "a core of its own (the classic CPS-1's)" : "with the 68000");
++        fprintf(stderr, "drawing: %s%s\n", bands > 1 ? (std::to_string(bands) + " bands at once, at each frame's end").c_str() : "a line at a time",
++                bandsChosen >= 0 ? " (CPS2_THREADS)" : "");
++    }
 +#endif
      bool running = true;
      // The CRT picture (the menu's command: recomp-common's crt_picture.h): a test grid in place of the game, which
      // doesn't run meanwhile; the player's presses its own
-@@ -797,6 +845,35 @@
+@@ -797,6 +857,35 @@
                  port.LeaveQuestion(recomp::kMenuBack);
                  continue;
              }
@@ -268,7 +509,7 @@ diff -ruN a/port/frontend_sdl.cpp b/port/frontend_sdl.cpp
              switch (ev.type) {
              case SDL_EVENT_QUIT:
                  port.KeepPicture(); // (the launcher's tile of the game: its last picture)
-@@ -1033,6 +1110,21 @@
+@@ -1033,6 +1122,21 @@
                      pads[i] |= kTag;
                  }
              }
@@ -290,7 +531,7 @@ diff -ruN a/port/frontend_sdl.cpp b/port/frontend_sdl.cpp
              if (!trigger) {
                  triggerChorded = false;
              }
-@@ -1367,7 +1459,22 @@
+@@ -1367,7 +1471,23 @@
              onlinePads.Clear();
          }
          const uint64_t workFrom = NowNs();
@@ -302,18 +543,19 @@ diff -ruN a/port/frontend_sdl.cpp b/port/frontend_sdl.cpp
 +        skippedInRow = skipPicture ? skippedInRow + 1 : 0;
 +        port.machine->drawing = !skipPicture;
 +        port.machine->profiling = profiling;
-+        port.machine->drawBands = drawBands;
++        port.machine->soundThread = soundThread;
++        port.machine->drawBands = bandsFor(*port.machine);
 +        const uint64_t profTick = profiling ? SDL_GetTicksNS() : 0;
-+        const bool ran = port.Tick();
+         const bool ran = port.Tick();
 +        port.machine->drawing = true;
 +        const uint64_t profTicked = profiling ? SDL_GetTicksNS() : 0;
 +#else
-         const bool ran = port.Tick();
++        const bool ran = port.Tick();
 +#endif
          if (sampleOnline) {
              if (ran) onlinePads.Accepted();
              std::copy_n(live.begin(), localPeople, port.pad);
-@@ -1403,6 +1510,19 @@
+@@ -1403,6 +1523,19 @@
                  audioLeast = 1;
              }
              soundFilter.Apply(made.data(), made.size() / 2, FeatureValue("sound_filter"), QSound::kSampleRate);
@@ -333,7 +575,7 @@ diff -ruN a/port/frontend_sdl.cpp b/port/frontend_sdl.cpp
              SDL_PutAudioStreamData(audio, made.data(), static_cast<int>(made.size() * sizeof(int16_t)));
          }
          // (the video being recorded: the game's sound as heard, the sound filter's and all; the soundtrack's below)
-@@ -1462,6 +1582,11 @@
+@@ -1462,6 +1595,11 @@
          if (ran) {
              port.AutoAheadFrame(NowNs() - workFrom); // (run-ahead's Auto: the frame's work, not the wait for the screen)
          }
@@ -345,7 +587,7 @@ diff -ruN a/port/frontend_sdl.cpp b/port/frontend_sdl.cpp
          if (port.gpuWanted && presenter.UsesGpu() && !presenter.Shaded() && !turned && !port.FramedColumns()) {
              if (port.gpuPicture.Device() != presenter.Device()) {
                  port.gpuPicture.Close();
-@@ -1505,6 +1630,10 @@
+@@ -1505,6 +1643,10 @@
                  presenter.Show(shown.data(), port.ShownWidth(), Video::kHeight, where, isZoomed ? &zoomed : nullptr);
              }
          }
@@ -356,7 +598,7 @@ diff -ruN a/port/frontend_sdl.cpp b/port/frontend_sdl.cpp
          // (the input lag readout, Port::Lag: to the refresh the picture goes up at, where the frame delay on the board's
          // clock can be and the screen's refreshes are followed; else to its handing over)
          const uint64_t up = Arcade().Handed();
-@@ -1518,6 +1647,9 @@
+@@ -1518,6 +1660,9 @@
              Arcade().BoardPace(arcadeMode); // (in an arcade mode, the rate as measured goes in the log)
              nextFrame += static_cast<uint64_t>(kFrameNs);
              const uint64_t now = SDL_GetTicksNS();
@@ -366,7 +608,7 @@ diff -ruN a/port/frontend_sdl.cpp b/port/frontend_sdl.cpp
              if (now > nextFrame && now - nextFrame > 100000000ull) {
                  nextFrame = now; // (fell far behind: start counting again)
              } else if (const uint64_t start = Arcade().BoardStart(nextFrame, now); start > now) {
-@@ -1548,6 +1680,41 @@
+@@ -1548,6 +1693,41 @@
                  }
              }
          }
@@ -409,8 +651,8 @@ diff -ruN a/port/frontend_sdl.cpp b/port/frontend_sdl.cpp
      if (earlyFrames) {
          fprintf(stderr, "early frame: %llu frames started early by a press\n", static_cast<unsigned long long>(earlyFrames));
 diff -ruN a/port/present.h b/port/present.h
---- a/port/present.h	2026-12-03 06:54:44.794168304 +0000
-+++ b/port/present.h	2026-12-03 06:54:44.870548889 +0000
+--- a/port/present.h	2026-12-03 11:22:36.834124254 +0000
++++ b/port/present.h	2026-12-03 11:22:38.444361738 +0000
 @@ -51,6 +51,11 @@
      int width = 0, height = 0, columns = 0;
  };
@@ -425,8 +667,8 @@ diff -ruN a/port/present.h b/port/present.h
      ~Presenter();
 diff -ruN a/ports/pandory/CMakeLists.txt b/ports/pandory/CMakeLists.txt
 --- a/ports/pandory/CMakeLists.txt	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/CMakeLists.txt	2026-12-03 06:54:44.870596679 +0000
-@@ -0,0 +1,115 @@
++++ b/ports/pandory/CMakeLists.txt	2026-12-03 11:22:38.444429789 +0000
+@@ -0,0 +1,117 @@
 +# cps2recomp for the Pandory DX: one game, built against SDL 2.0.7 through the SDL3 translation layer in compat/.
 +# (The same file also builds on a PC with SDL2 installed, which is how the layer is tried out and how a game's program is dumped.)
 +#   cmake -S ports/pandory -B build -DSRC=<cps2recomp tree> -DGAME=sfa2 [-DCMAKE_TOOLCHAIN_FILE=...]
@@ -503,7 +745,9 @@ diff -ruN a/ports/pandory/CMakeLists.txt b/ports/pandory/CMakeLists.txt
 +option(CPS2_PANDORY_O3 "the machine's code at -O3" ON)
 +if (CPS2_PANDORY_O3 AND CMAKE_BUILD_TYPE STREQUAL "Release")
 +    foreach (f ${MACHINE_SOURCES})
-+        if (NOT f MATCHES "ymfm_opm")
++        if (f MATCHES "ymfm_opm")
++            set_source_files_properties("${f}" PROPERTIES COMPILE_OPTIONS "-w;-O3") # (its warnings off, as above: and -O3 too)
++        else ()
 +            set_source_files_properties("${f}" PROPERTIES COMPILE_OPTIONS "-O3")
 +        endif ()
 +    endforeach ()
@@ -544,8 +788,8 @@ diff -ruN a/ports/pandory/CMakeLists.txt b/ports/pandory/CMakeLists.txt
 +target_link_libraries(${GAME} PRIVATE Threads::Threads m dl)
 diff -ruN a/ports/pandory/GAME.sh.in b/ports/pandory/GAME.sh.in
 --- a/ports/pandory/GAME.sh.in	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/GAME.sh.in	2026-12-03 06:54:44.870609037 +0000
-@@ -0,0 +1,54 @@
++++ b/ports/pandory/GAME.sh.in	2026-12-03 11:22:38.444458198 +0000
+@@ -0,0 +1,59 @@
 +#!/bin/sh
 +# @TITLE@ launcher for Pandory DX.
 +GAME="@GAME@"
@@ -561,16 +805,19 @@ diff -ruN a/ports/pandory/GAME.sh.in b/ports/pandory/GAME.sh.in
 +if [ -z "$GAME_DIR" ]; then echo "ERROR: Could not find ${GAME}" >&2; exit 1; fi
 +cd "$GAME_DIR" || exit 1
 +for GOV in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-+    echo performance > "$GOV" 2>/dev/null
++    [ -e "$GOV" ] && echo performance > "$GOV" 2>/dev/null
 +done
-+# A log (cps2.log: the renderer, the sound and any crash note) is written while this is a new port. Create an empty file named
-+# "nolog" in this folder to stop it.
-+if [ -e "${GAME_DIR}/nolog" ]; then
-+    LOG="/dev/null"
-+else
++# The log, only if asked for: put a file named cps2.log in this folder (an empty one will do) and each start writes it
++# afresh: the renderer, the sound, the keys, any crash note, and a "profile:" line every 120 frames (where a frame's time
++# goes). Delete the file to stop it. Without it nothing is written, and the game keeps no time.
++if [ -e "${GAME_DIR}/cps2.log" ]; then
 +    LOG="${GAME_DIR}/cps2.log"
 +    echo "governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)" > "$LOG"
 +    echo "stack limit: $(ulimit -s), $(grep -E 'MemAvailable|MemFree' /proc/meminfo 2>/dev/null | head -1)" >> "$LOG"
++    export CPS2_PROFILE=1
++else
++    LOG="/dev/null"
++    export CPS2_PROFILE=0
 +fi
 +# Your ROM set: a zip, or a folder of its files, in rom/ (the set's name: --help)
 +# (or, as the builder leaves them, every game's set in one folder beside the games: cps2/roms/@ROMSET@.zip)
@@ -587,12 +834,14 @@ diff -ruN a/ports/pandory/GAME.sh.in b/ports/pandory/GAME.sh.in
 +# Speed switches (edit the number):
 +#   CPS2_FRAMESKIP  pictures left undrawn in a row when the game runs late (the game, its sound and controls never skip):
 +#                   0 off, 1 (the usual), up to 4
-+#   CPS2_PROFILE    1: a "profile:" line in cps2.log every 120 frames, where a frame's time goes (0: none)
-+#   CPS2_THREADS    the picture drawn in so many bands at once, one a core (the same picture): 4 (the usual), 2, 3,
-+#                   or 0 to draw it a line at a time as the game runs
-+export CPS2_THREADS=4
++#   CPS2_THREADS    the picture drawn in so many bands at once, one a core (the same picture). Left out: chosen by the game,
++#                   3 where its sound has a core of its own (below), 4 elsewhere; or 2, 3, 4, or 0 to draw it a line at a
++#                   time as the game runs
++# export CPS2_THREADS=4
++#   CPS2_SOUND_THREAD  1: the sound of the CPS-1 games with FM music (Ghouls, Final Fight, Street Fighter II...) made on a
++#                   core of its own (the same sound); 0: with the game, as on a PC
++export CPS2_SOUND_THREAD=1
 +export CPS2_FRAMESKIP=1
-+export CPS2_PROFILE=1
 +export HOME="$GAME_DIR"
 +echo "volume: mixer at $(amixer cget name='Master Playback Volume' 2>/dev/null | sed -n 's/.*: values=//p') (the game plays at a tenth of it)" >> "$LOG"
 +set -- ./"$GAME" --fullscreen --video native --rom "$ROM_ARG" --eeprom "${GAME_DIR}/eeprom.bin" --settings "${GAME_DIR}/settings.ini" "$@"
@@ -602,8 +851,8 @@ diff -ruN a/ports/pandory/GAME.sh.in b/ports/pandory/GAME.sh.in
 +exit "$EXIT_CODE"
 diff -ruN a/ports/pandory/README.md b/ports/pandory/README.md
 --- a/ports/pandory/README.md	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/README.md	2026-12-03 06:54:44.870622338 +0000
-@@ -0,0 +1,56 @@
++++ b/ports/pandory/README.md	2026-12-03 11:22:38.444475616 +0000
+@@ -0,0 +1,64 @@
 +# cps2recomp on the Pandory DX
 +
 +One CPS-2 game at a time, for the Pandory DX (Rockchip RK3128, 4 x Cortex-A7, 32-bit hard-float NEON, Mali-400, SDL 2.0.7, glibc 2.26,
@@ -641,18 +890,26 @@ diff -ruN a/ports/pandory/README.md b/ports/pandory/README.md
 +
 +Copy `pandory/` and `roms_pandory/` to the root of `/media/usb0/` (or `/media/sdcard/`, `/mnt/sdcard/`, `/media/mmcblk1p1/`): they hold
 +`roms_pandory/scripts/SFA2.sh` and `pandory/cps2/sfa2/sfa2`. Put the ROM set (the zip, or its files) in `pandory/cps2/sfa2/rom/`. `settings.ini`, the game's EEPROM and the log
-+(`cps2.log`, until you create an empty file named `nolog` there) stay in `pandory/cps2/sfa2/`.
++(`cps2.log`, only if you put a file of that name there: an empty one will do) stay in `pandory/cps2/sfa2/`.
 +
 +## Speed on the device
 +
 +* **The picture** is the board's own 384 x 224, stretched to the screen in one draw, each pixel a sharp block (nearest
 +  neighbour; the menu's Scaling "Smooth" blends it instead). It is never enlarged first: on the Mali-400 that cost more
 +  than the rest of the frame.
-+* **Drawing** is done at each frame's end, in bands on the device's four cores at once (`CPS2_THREADS` in the launcher,
-+  4; 0 draws a line at a time as the game runs, as on a PC). The bands are drawn from the frame's records, the same data
++* **Drawing** is done at each frame's end, in bands on the device's four cores at once: 4, or 3 for the games whose sound
++  has a core of its own (below), so that each thread has a core (`CPS2_THREADS` in the launcher sets it; 0 draws a line at
++  a time as the game runs, as on a PC). The bands are drawn from the frame's records, the same data
 +  the PC version's GPU picture is drawn from, and the picture is the same either way (`ports/pandory/tests/bands_test.cpp`
 +  checks the bands against one pass; `--video check` checks the records against the board's picture with your ROM).
-+* **The profile line** (`CPS2_PROFILE=1`, in `cps2.log`) ends with the cost of each picture shown (drawing, showing and
++* **The sound of the CPS-1 games with FM music** (Ghouls'n Ghosts, Final Fight, Street Fighter II: a Z80, a YM2151 and
++  an OKI, which can take 6 to 7 ms of a frame) is made on a core of its own (`CPS2_SOUND_THREAD` in the launcher, 1; 0
++  makes it with the game, as on a PC). All the sound side has of the game's is the two latches it reads, so each line hands
++  it the latches as the game's line left them, and its samples join the frame's at its end: the same sound, to the byte,
++  in the same frame (`tests/sound_thread_test.sh` checks it with a synthetic ROM set, no game's ROM needed). The QSound
++  games (Dino, Punisher, the CPS-2) keep it with the game: their sound side and the game share memory both ways. The
++  YM2151's code (`third_party/ymfm_opm.cpp`) is built at `-O3` like the rest of the machine (it was left at `-O2`).
++* **The profile line** (in `cps2.log`, when there is one: the launcher turns it on with the log) ends with the cost of each picture shown (drawing, showing and
 +  the present/swap within it), which the averages before it spread over the skipped frames too.
 +
 +## Not known
@@ -662,7 +919,7 @@ diff -ruN a/ports/pandory/README.md b/ports/pandory/README.md
 +and the in-game timing readout will say.
 diff -ruN a/ports/pandory/build-all.sh b/ports/pandory/build-all.sh
 --- a/ports/pandory/build-all.sh	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/build-all.sh	2026-12-03 06:54:44.870633756 +0000
++++ b/ports/pandory/build-all.sh	2026-12-03 11:22:38.444606087 +0000
 @@ -0,0 +1,32 @@
 +#!/bin/sh
 +# Builds every game of games/ whose ROM set is in a folder: one device build each (see build.sh), into one package.
@@ -698,7 +955,7 @@ diff -ruN a/ports/pandory/build-all.sh b/ports/pandory/build-all.sh
 +done
 diff -ruN a/ports/pandory/build.sh b/ports/pandory/build.sh
 --- a/ports/pandory/build.sh	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/build.sh	2026-12-03 06:54:44.870643330 +0000
++++ b/ports/pandory/build.sh	2026-12-03 11:22:38.444625024 +0000
 @@ -0,0 +1,72 @@
 +#!/bin/sh
 +# Builds one cps2recomp game for the Pandory DX (32-bit ARM, SDL 2.0.7, OpenGL ES 2) on a Linux PC.
@@ -774,7 +1031,7 @@ diff -ruN a/ports/pandory/build.sh b/ports/pandory/build.sh
 +echo "Done: $GAME in $PKG  (copy 'pandory' and 'roms_pandory' to the root of the USB stick / SD card; put your ROM set in pandory/cps2/$GAME/rom, or as pandory/cps2/roms/$ROMSET.zip)"
 diff -ruN "a/ports/pandory/builder/Build Pandory Games (Mac).command" "b/ports/pandory/builder/Build Pandory Games (Mac).command"
 --- "a/ports/pandory/builder/Build Pandory Games (Mac).command"	1970-01-01 00:00:00.000000000 +0000
-+++ "b/ports/pandory/builder/Build Pandory Games (Mac).command"	2026-12-03 06:54:44.870668885 +0000
++++ "b/ports/pandory/builder/Build Pandory Games (Mac).command"	2026-12-03 11:22:38.444695482 +0000
 @@ -0,0 +1,52 @@
 +#!/bin/bash
 +# Builds the Pandory DX games whose ROM sets are in a folder: double-click this in the Finder (or run it with the folder:
@@ -830,7 +1087,7 @@ diff -ruN "a/ports/pandory/builder/Build Pandory Games (Mac).command" "b/ports/p
 +exit $status
 diff -ruN "a/ports/pandory/builder/Build Pandory Games (Windows).bat" "b/ports/pandory/builder/Build Pandory Games (Windows).bat"
 --- "a/ports/pandory/builder/Build Pandory Games (Windows).bat"	1970-01-01 00:00:00.000000000 +0000
-+++ "b/ports/pandory/builder/Build Pandory Games (Windows).bat"	2026-12-03 06:54:44.870680205 +0000
++++ "b/ports/pandory/builder/Build Pandory Games (Windows).bat"	2026-12-03 11:22:38.444835950 +0000
 @@ -0,0 +1,5 @@
 +@echo off
 +rem Builds the Pandory DX games whose ROM sets are in a folder (choose it, or drop the folder on this file).
@@ -839,7 +1096,7 @@ diff -ruN "a/ports/pandory/builder/Build Pandory Games (Windows).bat" "b/ports/p
 +pause
 diff -ruN a/ports/pandory/builder/README.txt b/ports/pandory/builder/README.txt
 --- a/ports/pandory/builder/README.txt	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/builder/README.txt	2026-12-03 06:54:44.870689350 +0000
++++ b/ports/pandory/builder/README.txt	2026-12-03 11:22:38.444855028 +0000
 @@ -0,0 +1,57 @@
 +cps2recomp game builder for the Pandory DX
 +==========================================
@@ -897,10 +1154,10 @@ diff -ruN a/ports/pandory/builder/README.txt b/ports/pandory/builder/README.txt
 +  A chooses, B goes back.
 +
 +IF SOMETHING GOES WRONG
-+  Each game's build log is in output/logs/GAME.log; on the Pandory, each game writes cps2.log beside it. Send those.
++  Each game's build log is in output/logs/GAME.log; on the Pandory, a game writes cps2.log in its folder only if you put a file of that name there (an empty one will do). Send those.
 diff -ruN a/ports/pandory/builder/build-games.sh b/ports/pandory/builder/build-games.sh
 --- a/ports/pandory/builder/build-games.sh	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/builder/build-games.sh	2026-12-03 06:54:44.870698575 +0000
++++ b/ports/pandory/builder/build-games.sh	2026-12-03 11:22:38.444920922 +0000
 @@ -0,0 +1,90 @@
 +#!/bin/bash
 +# Builds every Pandory DX game whose ROM set is in a folder of yours.
@@ -994,7 +1251,7 @@ diff -ruN a/ports/pandory/builder/build-games.sh b/ports/pandory/builder/build-g
 +exec python3 "$KIT/builder/builder.py" --roms "$ROMS" "${REST[@]}"
 diff -ruN a/ports/pandory/builder/builder.py b/ports/pandory/builder/builder.py
 --- a/ports/pandory/builder/builder.py	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/builder/builder.py	2026-12-03 06:54:44.870711016 +0000
++++ b/ports/pandory/builder/builder.py	2026-12-03 11:22:38.445085064 +0000
 @@ -0,0 +1,433 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: GPL-3.0-only
@@ -1431,7 +1688,7 @@ diff -ruN a/ports/pandory/builder/builder.py b/ports/pandory/builder/builder.py
 +    sys.exit(main())
 diff -ruN a/ports/pandory/builder/mac/Dockerfile b/ports/pandory/builder/mac/Dockerfile
 --- a/ports/pandory/builder/mac/Dockerfile	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/builder/mac/Dockerfile	2026-12-03 06:54:44.870769952 +0000
++++ b/ports/pandory/builder/mac/Dockerfile	2026-12-03 11:22:38.445488027 +0000
 @@ -0,0 +1,8 @@
 +# The Linux the Mac builder builds in (Docker Desktop, OrbStack or Colima): Ubuntu 24.04 for the Mac's own processor
 +# (arm64 on Apple silicon, amd64 on Intel), with Ubuntu's GCC 13.3 for ARM, the same compiler the Linux and Windows kits carry.
@@ -1443,7 +1700,7 @@ diff -ruN a/ports/pandory/builder/mac/Dockerfile b/ports/pandory/builder/mac/Doc
 +ENV PANDORY_SYSTEM_GCC=1
 diff -ruN a/ports/pandory/builder/mac-in-container.sh b/ports/pandory/builder/mac-in-container.sh
 --- a/ports/pandory/builder/mac-in-container.sh	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/builder/mac-in-container.sh	2026-12-03 06:54:44.870781864 +0000
++++ b/ports/pandory/builder/mac-in-container.sh	2026-12-03 11:22:38.445673531 +0000
 @@ -0,0 +1,22 @@
 +#!/bin/bash
 +# Run inside the builder's Linux by "Build Pandory Games (Mac).command": the kit (at /kit, the Mac's folder) is copied into the
@@ -1469,7 +1726,7 @@ diff -ruN a/ports/pandory/builder/mac-in-container.sh b/ports/pandory/builder/ma
 +PANDORY_WRAPPED=1 python3 /work/kit/builder/builder.py --roms /roms --out /work/kit/output "$@"
 diff -ruN a/ports/pandory/builder/make-kit.sh b/ports/pandory/builder/make-kit.sh
 --- a/ports/pandory/builder/make-kit.sh	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/builder/make-kit.sh	2026-12-03 06:54:44.870795902 +0000
++++ b/ports/pandory/builder/make-kit.sh	2026-12-03 11:22:38.445749619 +0000
 @@ -0,0 +1,51 @@
 +#!/bin/bash
 +# Makes the game builder kits from this source tree (with the Pandory patch in it), the SDK bundle and the device toolchain:
@@ -1524,7 +1781,7 @@ diff -ruN a/ports/pandory/builder/make-kit.sh b/ports/pandory/builder/make-kit.s
 +rm -rf "$STAGE"
 diff -ruN a/ports/pandory/builder/windows-run.sh b/ports/pandory/builder/windows-run.sh
 --- a/ports/pandory/builder/windows-run.sh	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/builder/windows-run.sh	2026-12-03 06:54:44.870805541 +0000
++++ b/ports/pandory/builder/windows-run.sh	2026-12-03 11:22:38.445818211 +0000
 @@ -0,0 +1,35 @@
 +#!/bin/bash
 +# Run by windows.ps1 inside WSL: the kit is copied into the Linux side (building on the Windows drive is many times slower),
@@ -1563,7 +1820,7 @@ diff -ruN a/ports/pandory/builder/windows-run.sh b/ports/pandory/builder/windows
 +PANDORY_WRAPPED=1 "$KIT/build-games.sh" "$ROMS" "$@"
 diff -ruN a/ports/pandory/builder/windows.ps1 b/ports/pandory/builder/windows.ps1
 --- a/ports/pandory/builder/windows.ps1	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/builder/windows.ps1	2026-12-03 06:54:44.870817825 +0000
++++ b/ports/pandory/builder/windows.ps1	2026-12-03 11:22:38.445883387 +0000
 @@ -0,0 +1,68 @@
 +# The Pandory DX game builder on Windows: the building is done in WSL (Windows' own Linux), which this sets up if needed.
 +# Started by "Build Pandory Games (Windows).bat"; a ROM folder can be dropped on that file.
@@ -1635,7 +1892,7 @@ diff -ruN a/ports/pandory/builder/windows.ps1 b/ports/pandory/builder/windows.ps
 +exit $status
 diff -ruN a/ports/pandory/compat/SDL3/SDL.h b/ports/pandory/compat/SDL3/SDL.h
 --- a/ports/pandory/compat/SDL3/SDL.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL.h	2026-12-03 06:54:44.870873236 +0000
++++ b/ports/pandory/compat/SDL3/SDL.h	2026-12-03 11:22:38.445968651 +0000
 @@ -0,0 +1,313 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// SDL3's API (the part cps2recomp uses) on SDL 2.0.7, for the Pandory DX (its own SDL is 2.0.7 with an OpenGL ES 2
@@ -1952,235 +2209,235 @@ diff -ruN a/ports/pandory/compat/SDL3/SDL.h b/ports/pandory/compat/SDL3/SDL.h
 +bool SDL_SetWindowIcon(SDL_Window *window, SDL_Surface *icon);
 diff -ruN a/ports/pandory/compat/SDL3/SDL_audio.h b/ports/pandory/compat/SDL3/SDL_audio.h
 --- a/ports/pandory/compat/SDL3/SDL_audio.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_audio.h	2026-12-03 06:54:44.870892692 +0000
++++ b/ports/pandory/compat/SDL3/SDL_audio.h	2026-12-03 11:22:38.446086617 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_clipboard.h b/ports/pandory/compat/SDL3/SDL_clipboard.h
 --- a/ports/pandory/compat/SDL3/SDL_clipboard.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_clipboard.h	2026-12-03 06:54:44.870901878 +0000
++++ b/ports/pandory/compat/SDL3/SDL_clipboard.h	2026-12-03 11:22:38.446160203 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_dialog.h b/ports/pandory/compat/SDL3/SDL_dialog.h
 --- a/ports/pandory/compat/SDL3/SDL_dialog.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_dialog.h	2026-12-03 06:54:44.870912343 +0000
++++ b/ports/pandory/compat/SDL3/SDL_dialog.h	2026-12-03 11:22:38.446219369 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_egl.h b/ports/pandory/compat/SDL3/SDL_egl.h
 --- a/ports/pandory/compat/SDL3/SDL_egl.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_egl.h	2026-12-03 06:54:44.870921182 +0000
++++ b/ports/pandory/compat/SDL3/SDL_egl.h	2026-12-03 11:22:38.446286126 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_error.h b/ports/pandory/compat/SDL3/SDL_error.h
 --- a/ports/pandory/compat/SDL3/SDL_error.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_error.h	2026-12-03 06:54:44.870930412 +0000
++++ b/ports/pandory/compat/SDL3/SDL_error.h	2026-12-03 11:22:38.446345950 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_events.h b/ports/pandory/compat/SDL3/SDL_events.h
 --- a/ports/pandory/compat/SDL3/SDL_events.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_events.h	2026-12-03 06:54:44.870939499 +0000
++++ b/ports/pandory/compat/SDL3/SDL_events.h	2026-12-03 11:22:38.446364760 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_filesystem.h b/ports/pandory/compat/SDL3/SDL_filesystem.h
 --- a/ports/pandory/compat/SDL3/SDL_filesystem.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_filesystem.h	2026-12-03 06:54:44.870948139 +0000
++++ b/ports/pandory/compat/SDL3/SDL_filesystem.h	2026-12-03 11:22:38.446419767 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_gamepad.h b/ports/pandory/compat/SDL3/SDL_gamepad.h
 --- a/ports/pandory/compat/SDL3/SDL_gamepad.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_gamepad.h	2026-12-03 06:54:44.870957563 +0000
++++ b/ports/pandory/compat/SDL3/SDL_gamepad.h	2026-12-03 11:22:38.446438416 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_gpu.h b/ports/pandory/compat/SDL3/SDL_gpu.h
 --- a/ports/pandory/compat/SDL3/SDL_gpu.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_gpu.h	2026-12-03 06:54:44.870971043 +0000
++++ b/ports/pandory/compat/SDL3/SDL_gpu.h	2026-12-03 11:22:38.446515947 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_hints.h b/ports/pandory/compat/SDL3/SDL_hints.h
 --- a/ports/pandory/compat/SDL3/SDL_hints.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_hints.h	2026-12-03 06:54:44.870980993 +0000
++++ b/ports/pandory/compat/SDL3/SDL_hints.h	2026-12-03 11:22:38.446586370 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_init.h b/ports/pandory/compat/SDL3/SDL_init.h
 --- a/ports/pandory/compat/SDL3/SDL_init.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_init.h	2026-12-03 06:54:44.870996075 +0000
++++ b/ports/pandory/compat/SDL3/SDL_init.h	2026-12-03 11:22:38.446656130 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_iostream.h b/ports/pandory/compat/SDL3/SDL_iostream.h
 --- a/ports/pandory/compat/SDL3/SDL_iostream.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_iostream.h	2026-12-03 06:54:44.871008783 +0000
++++ b/ports/pandory/compat/SDL3/SDL_iostream.h	2026-12-03 11:22:38.446714037 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_joystick.h b/ports/pandory/compat/SDL3/SDL_joystick.h
 --- a/ports/pandory/compat/SDL3/SDL_joystick.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_joystick.h	2026-12-03 06:54:44.871017712 +0000
++++ b/ports/pandory/compat/SDL3/SDL_joystick.h	2026-12-03 11:22:38.446732453 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_keyboard.h b/ports/pandory/compat/SDL3/SDL_keyboard.h
 --- a/ports/pandory/compat/SDL3/SDL_keyboard.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_keyboard.h	2026-12-03 06:54:44.871026512 +0000
++++ b/ports/pandory/compat/SDL3/SDL_keyboard.h	2026-12-03 11:22:38.446748940 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_keycode.h b/ports/pandory/compat/SDL3/SDL_keycode.h
 --- a/ports/pandory/compat/SDL3/SDL_keycode.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_keycode.h	2026-12-03 06:54:44.871036464 +0000
++++ b/ports/pandory/compat/SDL3/SDL_keycode.h	2026-12-03 11:22:38.446822242 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_locale.h b/ports/pandory/compat/SDL3/SDL_locale.h
 --- a/ports/pandory/compat/SDL3/SDL_locale.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_locale.h	2026-12-03 06:54:44.871046953 +0000
++++ b/ports/pandory/compat/SDL3/SDL_locale.h	2026-12-03 11:22:38.446889034 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_log.h b/ports/pandory/compat/SDL3/SDL_log.h
 --- a/ports/pandory/compat/SDL3/SDL_log.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_log.h	2026-12-03 06:54:44.871056184 +0000
++++ b/ports/pandory/compat/SDL3/SDL_log.h	2026-12-03 11:22:38.446907338 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_main.h b/ports/pandory/compat/SDL3/SDL_main.h
 --- a/ports/pandory/compat/SDL3/SDL_main.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_main.h	2026-12-03 06:54:44.871064870 +0000
++++ b/ports/pandory/compat/SDL3/SDL_main.h	2026-12-03 11:22:38.446925357 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_messagebox.h b/ports/pandory/compat/SDL3/SDL_messagebox.h
 --- a/ports/pandory/compat/SDL3/SDL_messagebox.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_messagebox.h	2026-12-03 06:54:44.871076813 +0000
++++ b/ports/pandory/compat/SDL3/SDL_messagebox.h	2026-12-03 11:22:38.447002010 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_misc.h b/ports/pandory/compat/SDL3/SDL_misc.h
 --- a/ports/pandory/compat/SDL3/SDL_misc.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_misc.h	2026-12-03 06:54:44.871087294 +0000
++++ b/ports/pandory/compat/SDL3/SDL_misc.h	2026-12-03 11:22:38.447069935 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_mouse.h b/ports/pandory/compat/SDL3/SDL_mouse.h
 --- a/ports/pandory/compat/SDL3/SDL_mouse.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_mouse.h	2026-12-03 06:54:44.871098102 +0000
++++ b/ports/pandory/compat/SDL3/SDL_mouse.h	2026-12-03 11:22:38.447089383 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_mutex.h b/ports/pandory/compat/SDL3/SDL_mutex.h
 --- a/ports/pandory/compat/SDL3/SDL_mutex.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_mutex.h	2026-12-03 06:54:44.871108136 +0000
++++ b/ports/pandory/compat/SDL3/SDL_mutex.h	2026-12-03 11:22:38.447154323 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_opengl.h b/ports/pandory/compat/SDL3/SDL_opengl.h
 --- a/ports/pandory/compat/SDL3/SDL_opengl.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_opengl.h	2026-12-03 06:54:44.871117288 +0000
++++ b/ports/pandory/compat/SDL3/SDL_opengl.h	2026-12-03 11:22:38.447211822 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_opengles2.h b/ports/pandory/compat/SDL3/SDL_opengles2.h
 --- a/ports/pandory/compat/SDL3/SDL_opengles2.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_opengles2.h	2026-12-03 06:54:44.871143624 +0000
++++ b/ports/pandory/compat/SDL3/SDL_opengles2.h	2026-12-03 11:22:38.447272400 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_pixels.h b/ports/pandory/compat/SDL3/SDL_pixels.h
 --- a/ports/pandory/compat/SDL3/SDL_pixels.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_pixels.h	2026-12-03 06:54:44.871158376 +0000
++++ b/ports/pandory/compat/SDL3/SDL_pixels.h	2026-12-03 11:22:38.447337891 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_platform.h b/ports/pandory/compat/SDL3/SDL_platform.h
 --- a/ports/pandory/compat/SDL3/SDL_platform.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_platform.h	2026-12-03 06:54:44.871168420 +0000
++++ b/ports/pandory/compat/SDL3/SDL_platform.h	2026-12-03 11:22:38.447406163 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_process.h b/ports/pandory/compat/SDL3/SDL_process.h
 --- a/ports/pandory/compat/SDL3/SDL_process.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_process.h	2026-12-03 06:54:44.871181252 +0000
++++ b/ports/pandory/compat/SDL3/SDL_process.h	2026-12-03 11:22:38.447473910 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_properties.h b/ports/pandory/compat/SDL3/SDL_properties.h
 --- a/ports/pandory/compat/SDL3/SDL_properties.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_properties.h	2026-12-03 06:54:44.871191584 +0000
++++ b/ports/pandory/compat/SDL3/SDL_properties.h	2026-12-03 11:22:38.447539195 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_rect.h b/ports/pandory/compat/SDL3/SDL_rect.h
 --- a/ports/pandory/compat/SDL3/SDL_rect.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_rect.h	2026-12-03 06:54:44.871201009 +0000
++++ b/ports/pandory/compat/SDL3/SDL_rect.h	2026-12-03 11:22:38.447557913 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_render.h b/ports/pandory/compat/SDL3/SDL_render.h
 --- a/ports/pandory/compat/SDL3/SDL_render.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_render.h	2026-12-03 06:54:44.871211019 +0000
++++ b/ports/pandory/compat/SDL3/SDL_render.h	2026-12-03 11:22:38.447624644 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_scancode.h b/ports/pandory/compat/SDL3/SDL_scancode.h
 --- a/ports/pandory/compat/SDL3/SDL_scancode.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_scancode.h	2026-12-03 06:54:44.871227002 +0000
++++ b/ports/pandory/compat/SDL3/SDL_scancode.h	2026-12-03 11:22:38.447695346 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_stdinc.h b/ports/pandory/compat/SDL3/SDL_stdinc.h
 --- a/ports/pandory/compat/SDL3/SDL_stdinc.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_stdinc.h	2026-12-03 06:54:44.871236094 +0000
++++ b/ports/pandory/compat/SDL3/SDL_stdinc.h	2026-12-03 11:22:38.447714347 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_surface.h b/ports/pandory/compat/SDL3/SDL_surface.h
 --- a/ports/pandory/compat/SDL3/SDL_surface.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_surface.h	2026-12-03 06:54:44.871245460 +0000
++++ b/ports/pandory/compat/SDL3/SDL_surface.h	2026-12-03 11:22:38.447779348 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_thread.h b/ports/pandory/compat/SDL3/SDL_thread.h
 --- a/ports/pandory/compat/SDL3/SDL_thread.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_thread.h	2026-12-03 06:54:44.871255308 +0000
++++ b/ports/pandory/compat/SDL3/SDL_thread.h	2026-12-03 11:22:38.447845122 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_timer.h b/ports/pandory/compat/SDL3/SDL_timer.h
 --- a/ports/pandory/compat/SDL3/SDL_timer.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_timer.h	2026-12-03 06:54:44.871267140 +0000
++++ b/ports/pandory/compat/SDL3/SDL_timer.h	2026-12-03 11:22:38.447912895 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_touch.h b/ports/pandory/compat/SDL3/SDL_touch.h
 --- a/ports/pandory/compat/SDL3/SDL_touch.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_touch.h	2026-12-03 06:54:44.871278232 +0000
++++ b/ports/pandory/compat/SDL3/SDL_touch.h	2026-12-03 11:22:38.447931844 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_version.h b/ports/pandory/compat/SDL3/SDL_version.h
 --- a/ports/pandory/compat/SDL3/SDL_version.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_version.h	2026-12-03 06:54:44.871288266 +0000
++++ b/ports/pandory/compat/SDL3/SDL_version.h	2026-12-03 11:22:38.448005317 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/SDL_video.h b/ports/pandory/compat/SDL3/SDL_video.h
 --- a/ports/pandory/compat/SDL3/SDL_video.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/SDL_video.h	2026-12-03 06:54:44.871300978 +0000
++++ b/ports/pandory/compat/SDL3/SDL_video.h	2026-12-03 11:22:38.448024173 +0000
 @@ -0,0 +1,2 @@
 +#pragma once
 +#include <SDL3/SDL.h>
 diff -ruN a/ports/pandory/compat/SDL3/sdl2_in_ns.h b/ports/pandory/compat/SDL3/sdl2_in_ns.h
 --- a/ports/pandory/compat/SDL3/sdl2_in_ns.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/SDL3/sdl2_in_ns.h	2026-12-03 06:54:44.871313899 +0000
++++ b/ports/pandory/compat/SDL3/sdl2_in_ns.h	2026-12-03 11:22:38.448041699 +0000
 @@ -0,0 +1,29 @@
 +// SDL 2.0.7's own header, inside namespace sdl2: its functions keep their C linkage names, but the global names
 +// SDL_Init, SDL_PollEvent ... stay free for the SDL3-style wrappers of SDL3/SDL.h.
@@ -2213,7 +2470,7 @@ diff -ruN a/ports/pandory/compat/SDL3/sdl2_in_ns.h b/ports/pandory/compat/SDL3/s
 +}
 diff -ruN a/ports/pandory/compat/sdl3on2.cpp b/ports/pandory/compat/sdl3on2.cpp
 --- a/ports/pandory/compat/sdl3on2.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/compat/sdl3on2.cpp	2026-12-03 06:54:44.871325134 +0000
++++ b/ports/pandory/compat/sdl3on2.cpp	2026-12-03 11:22:38.448133156 +0000
 @@ -0,0 +1,634 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// SDL3's API on SDL 2.0.7 (SDL3/SDL.h): the parts that are more than a renaming.
@@ -2851,7 +3108,7 @@ diff -ruN a/ports/pandory/compat/sdl3on2.cpp b/ports/pandory/compat/sdl3on2.cpp
 +bool SDL_SetWindowIcon(SDL_Window *, SDL_Surface *) { return true; }
 diff -ruN a/ports/pandory/cxxrt.sh b/ports/pandory/cxxrt.sh
 --- a/ports/pandory/cxxrt.sh	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/cxxrt.sh	2026-12-03 06:54:44.871346581 +0000
++++ b/ports/pandory/cxxrt.sh	2026-12-03 11:22:38.448255684 +0000
 @@ -0,0 +1,50 @@
 +#!/bin/sh
 +# Builds libstdc++ 13.3 (static) against the device's glibc 2.23 headers, so a C++20 program built with a modern GCC runs on the
@@ -2905,7 +3162,7 @@ diff -ruN a/ports/pandory/cxxrt.sh b/ports/pandory/cxxrt.sh
 +echo "libstdc++ installed in $OUT"
 diff -ruN a/ports/pandory/gcc13_armhf.cmake b/ports/pandory/gcc13_armhf.cmake
 --- a/ports/pandory/gcc13_armhf.cmake	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/gcc13_armhf.cmake	2026-12-03 06:54:44.871355920 +0000
++++ b/ports/pandory/gcc13_armhf.cmake	2026-12-03 11:22:38.448275541 +0000
 @@ -0,0 +1,29 @@
 +# Toolchain file for the Pandory DX with a modern compiler: GCC 13's front end (C++20), the device's glibc 2.23 headers and libs (the Linaro
 +# sysroot of pandorydx-toolchain), and a libstdc++ 13 built against that glibc (ports/pandory/build.sh builds it): linked in, so the device's
@@ -2938,7 +3195,7 @@ diff -ruN a/ports/pandory/gcc13_armhf.cmake b/ports/pandory/gcc13_armhf.cmake
 +set(CMAKE_SKIP_RPATH TRUE)
 diff -ruN a/ports/pandory/src/gpu_picture_none.cpp b/ports/pandory/src/gpu_picture_none.cpp
 --- a/ports/pandory/src/gpu_picture_none.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/src/gpu_picture_none.cpp	2026-12-03 06:54:44.871381443 +0000
++++ b/ports/pandory/src/gpu_picture_none.cpp	2026-12-03 11:22:38.448313687 +0000
 @@ -0,0 +1,21 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// The GPU's picture (port/gpu_picture.cpp: SDL's GPU API, storage buffers) is not on the Pandory DX (OpenGL ES 2, SDL 2.0.7): the CPU
@@ -2963,7 +3220,7 @@ diff -ruN a/ports/pandory/src/gpu_picture_none.cpp b/ports/pandory/src/gpu_pictu
 +} // namespace port
 diff -ruN a/ports/pandory/src/pandory_audio.h b/ports/pandory/src/pandory_audio.h
 --- a/ports/pandory/src/pandory_audio.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/src/pandory_audio.h	2026-12-03 06:54:44.871397162 +0000
++++ b/ports/pandory/src/pandory_audio.h	2026-12-03 11:22:38.448332749 +0000
 @@ -0,0 +1,7 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// The Pandory DX's sound device (compat/sdl3on2.cpp): how many times it asked for sound and some was not there
@@ -2974,7 +3231,7 @@ diff -ruN a/ports/pandory/src/pandory_audio.h b/ports/pandory/src/pandory_audio.
 +int PandoryAudioShortfalls(); // (since the start)
 diff -ruN a/ports/pandory/src/pandory_start.h b/ports/pandory/src/pandory_start.h
 --- a/ports/pandory/src/pandory_start.h	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/src/pandory_start.h	2026-12-03 06:54:44.871406133 +0000
++++ b/ports/pandory/src/pandory_start.h	2026-12-03 11:22:38.448348627 +0000
 @@ -0,0 +1,80 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// The Pandory DX cabinet's Start keys (1 and 2), frame by frame. Pure: the clock is the frames it is stepped with.
@@ -3058,7 +3315,7 @@ diff -ruN a/ports/pandory/src/pandory_start.h b/ports/pandory/src/pandory_start.
 +} // namespace pandory
 diff -ruN a/ports/pandory/src/present.cpp b/ports/pandory/src/present.cpp
 --- a/ports/pandory/src/present.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/src/present.cpp	2026-12-03 06:54:44.871415707 +0000
++++ b/ports/pandory/src/present.cpp	2026-12-03 11:22:38.448369549 +0000
 @@ -0,0 +1,337 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// Copyright (C) 2026 Tommy McLeroy. Part of cps2recomp.
@@ -3399,7 +3656,7 @@ diff -ruN a/ports/pandory/src/present.cpp b/ports/pandory/src/present.cpp
 +} // namespace port
 diff -ruN a/ports/pandory/src/shading_none.cpp b/ports/pandory/src/shading_none.cpp
 --- a/ports/pandory/src/shading_none.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/src/shading_none.cpp	2026-12-03 06:54:44.871429884 +0000
++++ b/ports/pandory/src/shading_none.cpp	2026-12-03 11:22:38.448390550 +0000
 @@ -0,0 +1,18 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// RetroArch shader presets (port/shading.cpp: desktop OpenGL and librashader) are not on the Pandory DX (OpenGL ES 2): never available.
@@ -3421,7 +3678,7 @@ diff -ruN a/ports/pandory/src/shading_none.cpp b/ports/pandory/src/shading_none.
 +} // namespace port
 diff -ruN a/ports/pandory/src/video_record_none.cpp b/ports/pandory/src/video_record_none.cpp
 --- a/ports/pandory/src/video_record_none.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/src/video_record_none.cpp	2026-12-03 06:54:44.871439135 +0000
++++ b/ports/pandory/src/video_record_none.cpp	2026-12-03 11:22:38.448406345 +0000
 @@ -0,0 +1,19 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// Recording a run as an MP4 (port/video_record.cpp: the H.264 and AAC encoders) is not on the Pandory DX: Start says so.
@@ -3444,7 +3701,7 @@ diff -ruN a/ports/pandory/src/video_record_none.cpp b/ports/pandory/src/video_re
 +} // namespace port
 diff -ruN a/ports/pandory/tests/bands_test.cpp b/ports/pandory/tests/bands_test.cpp
 --- a/ports/pandory/tests/bands_test.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/tests/bands_test.cpp	2026-12-03 06:54:44.871460049 +0000
++++ b/ports/pandory/tests/bands_test.cpp	2026-12-03 11:22:38.564745987 +0000
 @@ -0,0 +1,106 @@
 +// The frame drawn in bands at once (NativeVideo::DrawFrameBands, the Pandory DX's CPS2_THREADS) is the same picture as
 +// drawn in one pass (DrawFrame), on frames with writes and palette uploads part way down, CPS-2 and CPS-1, for 1 to 8
@@ -3554,7 +3811,7 @@ diff -ruN a/ports/pandory/tests/bands_test.cpp b/ports/pandory/tests/bands_test.
 +}
 diff -ruN a/ports/pandory/tests/shim_test.cpp b/ports/pandory/tests/shim_test.cpp
 --- a/ports/pandory/tests/shim_test.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/tests/shim_test.cpp	2026-12-03 06:54:44.871479951 +0000
++++ b/ports/pandory/tests/shim_test.cpp	2026-12-03 11:22:38.564850209 +0000
 @@ -0,0 +1,61 @@
 +// The SDL3-on-SDL2 layer (compat/): events converted, properties, an audio stream's queue and rate, a texture kept across a filter change.
 +// On a PC:  g++ -std=c++20 -I../compat -I/usr/include/SDL2 shim_test.cpp ../compat/sdl3on2.cpp -lSDL2 -o shim_test
@@ -3617,9 +3874,36 @@ diff -ruN a/ports/pandory/tests/shim_test.cpp b/ports/pandory/tests/shim_test.cp
 +    std::printf(fails ? "FAILED %d\n" : "sdl3-on-sdl2 layer ok\n", fails);
 +    return fails != 0;
 +}
+diff -ruN a/ports/pandory/tests/sound_thread_test.sh b/ports/pandory/tests/sound_thread_test.sh
+--- a/ports/pandory/tests/sound_thread_test.sh	1970-01-01 00:00:00.000000000 +0000
++++ b/ports/pandory/tests/sound_thread_test.sh	2026-12-03 11:22:38.562708410 +0000
+@@ -0,0 +1,23 @@
++#!/bin/sh
++# The classic CPS-1's sound side on its own core (CPS2_SOUND_THREAD) makes the same sound as with the 68000: a PC build
++# of Final Fight from these build files plays a synthetic ROM set (synth_cps1_sound.py: a 68000 program that keeps
++# changing the sound latches, a Z80 program that plays the YM2151 and the OKI from them) for 600 frames with the thread
++# and without, 20 times, and the two sounds must be the same to the byte. No ROM of the game is needed.
++#   sh ports/pandory/tests/sound_thread_test.sh      (from the source's top folder; needs SDL2, zlib, cmake, ninja)
++set -e
++ROOT=$(pwd)
++B=$ROOT/build/sound-thread-test
++mkdir -p "$B/zlibinc"
++cp /usr/include/zlib.h "$B/zlibinc/"
++if [ -f /usr/include/zconf.h ]; then cp /usr/include/zconf.h "$B/zlibinc/"; else cp /usr/include/*/zconf.h "$B/zlibinc/"; fi
++cmake -S ports/pandory -B "$B/host" -G Ninja -DSRC="$ROOT" -DGAME=ffight -DWORK_DIR="$B/work" -DCMAKE_BUILD_TYPE=Release -DZLIB_INCLUDE_DIR="$B/zlibinc" > /dev/null
++ninja -C "$B/host" > /dev/null
++python3 -I ports/pandory/tests/synth_cps1_sound.py "$ROOT" "$B/synth.zip" > /dev/null
++run() { CPS2_SOUND_THREAD=$1 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 60 "$B/host/ffight" --rom "$B/synth.zip" --headless --frames 600 --audio-dump "$2" > /dev/null 2>&1; }
++run 0 "$B/without.wav"
++bad=0
++for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
++    if ! run 1 "$B/with.wav" || ! cmp -s "$B/with.wav" "$B/without.wav"; then bad=$((bad + 1)); fi
++done
++if [ "$bad" -ne 0 ]; then echo "FAIL: $bad of 20 runs with the thread hung or sounded different"; exit 1; fi
++echo "OK: 20 runs with the sound side on its own core, the same sound as without ($(wc -c < "$B/without.wav") bytes each)"
 diff -ruN a/ports/pandory/tests/start_test.cpp b/ports/pandory/tests/start_test.cpp
 --- a/ports/pandory/tests/start_test.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ports/pandory/tests/start_test.cpp	2026-12-03 06:54:44.871492568 +0000
++++ b/ports/pandory/tests/start_test.cpp	2026-12-03 11:22:38.564933487 +0000
 @@ -0,0 +1,84 @@
 +// The cabinet's Start keys: coin then Start, a tap made long enough, a 1+2 chord that does nothing in the game.
 +//   g++ -std=c++20 -I../src start_test.cpp -o start_test && ./start_test
@@ -3705,9 +3989,111 @@ diff -ruN a/ports/pandory/tests/start_test.cpp b/ports/pandory/tests/start_test.
 +    std::printf(fails ? "FAILED %d\n" : "start keys ok\n", fails);
 +    return fails != 0;
 +}
+diff -ruN a/ports/pandory/tests/synth_cps1_sound.py b/ports/pandory/tests/synth_cps1_sound.py
+--- a/ports/pandory/tests/synth_cps1_sound.py	1970-01-01 00:00:00.000000000 +0000
++++ b/ports/pandory/tests/synth_cps1_sound.py	2026-12-03 11:22:38.448444728 +0000
+@@ -0,0 +1,98 @@
++# A synthetic Final Fight ROM set for testing the classic CPS-1 sound side: a 68000 program that keeps writing a
++# changing value to the sound latches, and a Z80 program that reads latch 1 and plays the YM2151 and the OKI with it.
++# Every file is forged to the CRC32 game.cfg names, so the port takes the set. Usage: synth_cps1_sound.py SRC OUT.zip
++import random, struct, sys, zipfile, zlib
++
++def forge(data, target):  # 4 bytes appended so that crc32(data + them) == target
++    table = []
++    for i in range(256):
++        c = i
++        for _ in range(8):
++            c = (c >> 1) ^ 0xEDB88320 if c & 1 else c >> 1
++        table.append(c)
++    rev = {t >> 24: i for i, t in enumerate(table)}
++    crc = zlib.crc32(data) ^ 0xFFFFFFFF
++    want = target ^ 0xFFFFFFFF
++    idx = [0] * 4
++    w = want
++    for k in range(3, -1, -1):
++        idx[k] = rev[w >> 24]
++        w = ((w ^ table[idx[k]]) << 8) & 0xFFFFFFFF
++    out = bytearray()
++    c = crc
++    for k in range(4):
++        b = (c ^ idx[k]) & 0xFF
++        out.append(b)
++        c = (c >> 8) ^ table[(c ^ b) & 0xFF]
++    return data + bytes(out)
++
++def cfg_files(path):
++    res = []
++    for line in open(path):
++        line = line.strip()
++        for key in ("program", "graphics", "sound_program", "samples"):
++            if line.startswith(key + " ") or line.startswith(key + "="):
++                for word in line.split("=", 1)[1].split():
++                    for part in word.split("+"):
++                        if ":" in part:
++                            n, c = part.split(":", 1)
++                            res.append((key, n, int(c.split("/")[0], 16)))
++    return res
++
++src, out = sys.argv[1], sys.argv[2]
++cfg = cfg_files(src + "/games/ffight/game.cfg")
++
++# ---- the 68000 program: reset vectors, then a loop at 0x400 writing d0 to both latches, a delay between
++P = bytearray(b"\x4e\x71" * (0x60000 // 2))          # (NOPs: the port reads its video_writes' places, up to 05EB84)
++P[0:4] = struct.pack(">I", 0xFF8000)
++P[4:8] = struct.pack(">I", 0x400)
++code = [0x7000,                                      # moveq #0,d0
++        0x33C0, 0x0080, 0x0180,                      # loop: move.w d0,$800180 (the request latch)
++        0x33C0, 0x0080, 0x0188,                      #       move.w d0,$800188 (the music volume latch)
++        0x5240,                                      #       addq.w #1,d0
++        0x323C, 0x00F7,                              #       move.w #247,d1
++        0x51C9, 0xFFFE,                              # dly:  dbra d1,dly
++        0x6000, 0x0000]                              #       bra loop
++bra_at = 0x400 + 2 * 12
++code[13] = (0x402 - (bra_at + 2)) & 0xFFFF
++for i, w in enumerate(code):
++    P[0x400 + 2 * i:0x402 + 2 * i] = struct.pack(">H", w)
++even, odd = bytes(P[0::2]), bytes(P[1::2])
++
++# ---- the Z80 program (the classic CPS-1's map: F000/F001 the YM2151, F002 the OKI, F008 latch 1)
++def ym(reg, val):
++    return [0x3E, reg, 0x32, 0x00, 0xF0, 0x3E, val, 0x32, 0x01, 0xF0]
++Z = [0xF3, 0x31, 0xF0, 0xD7]                         # di; ld sp,$D7F0
++Z += ym(0x20, 0xC7)                                  # channel 0: both sides, algorithm 7
++for base, val in ((0x40, 0x01), (0x60, 0x08), (0x80, 0x1F), (0xE0, 0x0F)):
++    for op in range(4):
++        Z += ym(base + 8 * op, val)
++loop = len(Z)
++Z += [0x3A, 0x08, 0xF0, 0x47]                        # loop: ld a,($F008); ld b,a
++Z += [0x3E, 0x28, 0x32, 0x00, 0xF0, 0x78, 0x32, 0x01, 0xF0]            # KC (the note) = the latch
++Z += [0x3E, 0x30, 0x32, 0x00, 0xF0, 0x78, 0x07, 0x07, 0x32, 0x01, 0xF0]  # KF = the latch << 2
++Z += ym(0x08, 0x00) + ym(0x08, 0x78)                 # key off, key on
++oki = [0x78, 0xE6, 0x07, 0xF6, 0x81, 0x32, 0x02, 0xF0,   # ld a,b; and 7; or $81; ld ($F002),a (a phrase)
++       0x3E, 0x10, 0x32, 0x02, 0xF0]                 # ld a,$10; ld ($F002),a (its first voice)
++Z += [0x78, 0xE6, 0x0F, 0x20, len(oki)] + oki        # ld a,b; and $0F; jr nz,skip
++Z += [0x0E, 0x60, 0x0D, 0x20, 0xFD]                  # skip: ld c,$60; dl: dec c; jr nz,dl
++Z += [0xC3, loop & 0xFF, loop >> 8]                  # jp loop
++S = bytes(Z) + bytes(0x10000 - len(Z))
++
++random.seed(7)
++with zipfile.ZipFile(out, "w") as zf:
++    for kind, name, crc in cfg:
++        if name == "ff_36.11f":
++            data = even
++        elif name == "ff_42.11h":
++            data = odd
++        elif name == "ff_09.12b":
++            data = S
++        elif kind == "samples":
++            data = bytes(random.getrandbits(8) for _ in range(0x20000))
++        else:
++            data = bytes(random.getrandbits(8) for _ in range(4096))
++        d = forge(data, crc)
++        assert zlib.crc32(d) & 0xFFFFFFFF == crc, name
++        zf.writestr(name, d)
++print("wrote", out)
 diff -ruN a/recomp-common/menu_sdl.h b/recomp-common/menu_sdl.h
---- a/recomp-common/menu_sdl.h	2026-12-03 06:54:44.803904231 +0000
-+++ b/recomp-common/menu_sdl.h	2026-12-03 06:54:44.873713652 +0000
+--- a/recomp-common/menu_sdl.h	2026-12-03 11:22:36.843762017 +0000
++++ b/recomp-common/menu_sdl.h	2026-12-03 11:22:38.571594301 +0000
 @@ -28,15 +28,28 @@
  namespace recomp::sdl {
  
@@ -3757,8 +4143,8 @@ diff -ruN a/recomp-common/menu_sdl.h b/recomp-common/menu_sdl.h
      constexpr Sint16 kTilt = 16384; // (half way)
      for (int i = 0; i < count; i++) {
 diff -ruN a/video/native.cpp b/video/native.cpp
---- a/video/native.cpp	2026-12-03 06:54:44.816394680 +0000
-+++ b/video/native.cpp	2026-12-03 06:54:44.877453825 +0000
+--- a/video/native.cpp	2026-12-03 11:22:36.858733630 +0000
++++ b/video/native.cpp	2026-12-03 11:22:38.630782692 +0000
 @@ -6,7 +6,10 @@
  #include "../machine/m68k.h"
  #include "../runtime/state.h"
@@ -3881,8 +4267,8 @@ diff -ruN a/video/native.cpp b/video/native.cpp
  
  void NativeVideo::FrameEnd() {
 diff -ruN a/video/native.h b/video/native.h
---- a/video/native.h	2026-12-03 06:54:44.816517603 +0000
-+++ b/video/native.h	2026-12-03 06:54:44.877094477 +0000
+--- a/video/native.h	2026-12-03 11:22:36.858793689 +0000
++++ b/video/native.h	2026-12-03 11:22:38.628964133 +0000
 @@ -72,6 +72,14 @@
      // does not draw its own (Machine::ownPicture, a guest board's: fight/guest_stages.cpp)
      bool LastFrame(FrameData &data) const;
