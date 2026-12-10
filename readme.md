@@ -22,6 +22,7 @@ CPS2 recomp | CPS2 recomp ( Pressing player 1 and 2 start together opens up menu
 | Outrun | Outrun arcade game Cannonball port (needs Out Run Rev B unzipped in the roms folder) | [Download ZIP](<https://github.com/Poligraf/pandorydx-binaries/blob/main/outrun.zip>) |
 | The Simpsons | The Simpsons arcade game (needs simpsons.zip arcade game) | [Download ZIP](<https://github.com/Poligraf/pandorydx-binaries/blob/main/simpsons.zip>) |
 | Teenage Mutant Ninja Turtles | TMNT arcade game (needs tmnt.zip arcade game) | [Download ZIP](<https://github.com/Poligraf/pandorydx-binaries/blob/main/tmnt.zip>) |
+| MAME 2010 | MAME 0.139 arcade emulator (needs MAME 0.139 ROM zips in the roms folder) | [Download ZIP](<https://github.com/Poligraf/pandorydx-binaries/blob/main/mame2010.zip>) |
 
 ### 🎮 Emulators & Game Engines
 
