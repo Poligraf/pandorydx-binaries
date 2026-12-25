@@ -98,7 +98,6 @@ The controls are in the `README.txt` inside each package, in `pandory/<game>/`.
 ## ℹ️ Notes
 
 - **No game ROMs or commercial game data are provided.** Use your own copies.
-- The zip files stored in this repository are older builds. Use the links above.
 - To report a problem, [open an issue here](https://github.com/Poligraf/pandorydx-binaries/issues), name the package and attach the `.log` file from the game's folder.
 - Back up your card before you change it.
 - The compiler and libraries used for the ports: [pandorydx-toolchain](https://github.com/Poligraf/pandorydx-toolchain).
