@@ -37,6 +37,7 @@ This page is the index. Each port has its own repository, with the source on its
 
 | Package | What it is | What you add | Download | Port |
 | --- | --- | --- | --- | --- |
+| **Amiberry** | Amiga (A500, A600, A1200). The sticks can work as mice; press 1 + 2 for the menu | Games in `roms_pandory/amiga/`; your Kickstart ROMs in `roms_pandory/bios/` (the free AROS ROM is included, but some games need a real Kickstart) | [amiberry.zip](https://github.com/Poligraf/amiberry/releases/latest/download/amiberry.zip) | [source](https://github.com/Poligraf/amiberry/tree/pandorydx) · [all releases](https://github.com/Poligraf/amiberry/releases) |
 | **DOSBox** | DOS, with a game list and an on-screen keyboard | One folder per game in `pandory/dosbox/games/` | [dosbox.zip](https://github.com/Poligraf/dosbox-pandorydx/releases/latest/download/dosbox.zip) | [source](https://github.com/Poligraf/dosbox-pandorydx/tree/pandorydx) · [all releases](https://github.com/Poligraf/dosbox-pandorydx/releases) |
 | **FCEUX** | NES / Famicom | Games in `roms_fc/` | [fceux.zip](https://github.com/Poligraf/fceux/releases/latest/download/fceux.zip) | [source](https://github.com/Poligraf/fceux/tree/pandorydx) · [all releases](https://github.com/Poligraf/fceux/releases) |
 | **Geolith** | Neo Geo, the accurate emulator. Hold Start + button 4 to quit | Games as `.neo` files in `roms_pandory/geolith/`; `neogeo.zip` in `roms_pandory/bios/` | [geolith.zip](https://github.com/Poligraf/geolith-pandorydx/releases/latest/download/geolith.zip) | [source](https://github.com/Poligraf/geolith-pandorydx/tree/pandorydx) · [all releases](https://github.com/Poligraf/geolith-pandorydx/releases) |
@@ -76,7 +77,6 @@ Source only: these have no release to download yet.
 
 | Port | What it is | Source |
 | --- | --- | --- |
-| **Amiberry** | Amiga emulator | [source](https://github.com/Poligraf/amiberry/tree/pandorydx) |
 | **DOSBox-X** | DOS emulator | [source](https://github.com/Poligraf/dosbox-x/tree/pandorydx) |
 | **GemRB** | Baldur's Gate, Icewind Dale and Planescape: Torment engine | [source](https://github.com/Poligraf/gemrb/tree/pandorydx) |
 | **Moonlight** | Game streaming from a PC | [source](https://github.com/Poligraf/moonlight-embedded/tree/pandorydx) |
